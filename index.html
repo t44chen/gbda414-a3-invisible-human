@@ -3,10 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Invisible Human</title>
+  <title>Spot the Human</title>
   <style>
     html, body { margin: 0; padding: 0; overflow: hidden; background: #0b0b0d; }
     canvas { display: block; }
+    /* Test mode (admin key T) */
+    #test {
+      position: fixed; inset: 0; overflow: auto; padding: 32px; box-sizing: border-box;
+      background: #0b0b0d; color: #fff; font: 400 20px "JetBrains Mono", monospace;
+    }
+    #test h1 { font: 500 32px "Space Grotesk", sans-serif; margin: 0 0 8px; }
+    #test table { border-collapse: collapse; margin-top: 16px; }
+    #test th, #test td { text-align: left; padding: 6px 32px 6px 0; border-bottom: 1px solid #333; }
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,6 +24,8 @@
   <!-- ml5 already bundles TensorFlow.js; share it with COCO-SSD instead of loading a second copy -->
   <script>window.tf = ml5.tf;</script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+  <!-- Packs the visitor photo export (admin key E) -->
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 </head>
 <body>
   <script src="sketch.js"></script>
