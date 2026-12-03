@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Spot the Human — Change Log</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body { font: 10.5pt/1.55 "Helvetica Neue", Arial, sans-serif; color: #1a1a1a; margin: 0; }
+  h1 { font-size: 22pt; margin: 0 0 4px; }
+  .sub { color: #666; margin-bottom: 18px; }
+  h2 { font-size: 14pt; margin: 22px 0 6px; padding-bottom: 4px; border-bottom: 2px solid #1a1a1a; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 12px 0 4px; break-after: avoid; }
+  ul { margin: 4px 0 8px; padding-left: 20px; }
+  li { margin: 2px 0; }
+  code { font: 9.5pt Menlo, monospace; background: #f1f1f1; padding: 1px 4px; border-radius: 3px; }
+  table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; break-inside: avoid; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #ddd; vertical-align: top; }
+  th { background: #f5f5f5; font-weight: 600; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .note { background: #fff8e6; border-left: 3px solid #ffb020; padding: 8px 12px; margin: 8px 0; break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<h1>Spot the Human — Change Log</h1>
+<div class="sub">All changes to <code>sketch.js</code> and <code>index.html</code> in this round · 2026-12-02</div>
+
+<h2>1. Scoring (same rules for visitor and AI)</h2>
+<table>
+  <tr><th></th><th>Before</th><th>After</th></tr>
+  <tr><td>Visitor</td><td>+100 / −50, plus a speed bonus</td><td rowspan="2">Right: +100 + speed bonus (up to +100)<br>Wrong: −50<br>Both use the same function, <code>scoreAnswer(right, ms)</code></td></tr>
+  <tr><td>AI</td><td>Different rule, so the two scores didn't line up</td></tr>
+</table>
+<ul>
+  <li>Speed bonus = <code>100 × max(0, 1 − time / 5 s)</code>: the faster, the higher.</li>
+  <li>When both players are right, the only difference in points is speed. Equal answers no longer give unexplained different scores.</li>
+</ul>
+
+<h3>The AI sees the same blurred photo</h3>
+<ul>
+  <li>Before, the AI looked at the sharp original. Now, like the visitor, it sees the photo go from blurred to clear over 5 seconds.</li>
+  <li>The AI looks every 0.5 s (<code>AI_STEP_MS = 500</code>). It answers HUMAN at the first look with confidence ≥ 0.5. If it never gets there by the time the photo is clear, it answers NO HUMAN.</li>
+  <li>AI time = the moment of the look it answered at + its real detection time, so its speed is a fair comparison.</li>
+  <li>Screen and AI share one blur function (<code>drawBlurred</code> / <code>blurredCopy</code>). Results are cached and the model is warmed up on start.</li>
+</ul>
+
+<h2>2. Second game: BECOME (fool the AI)</h2>
+<ul>
+  <li><b>Leaving the frame no longer counts as fooling the AI.</b> It's only "Fooled" when you're in the frame and the AI doesn't see you.</li>
+  <li><b>Better presence check</b> (covering your face with a tissue box used to count as "out of frame"):
+    <ul>
+      <li>Pose: 2 keypoints at confidence 0.3 are enough to count as someone there.</li>
+      <li>Empty-room check: the camera image is compared with a saved shot of the empty zone. If more than 12% of it changed, someone is there.</li>
+      <li>Admin key <b>B</b> (press twice within 10 s) saves the empty-zone shot.</li>
+    </ul>
+  </li>
+  <li>With nobody there, it shows "Nobody in frame" in grey.</li>
+  <li><b>Linked to SPOT:</b> the result screen says "Next: be the human the AI misses." and leads to a BECOME intro screen.</li>
+</ul>
+
+<h2>3. New transition screens / countdowns</h2>
+<table>
+  <tr><th>Screen</th><th>Length</th><th>Content</th></tr>
+  <tr><td>Start → first photo</td><td>5 s</td><td>Title "Is there a human in the photo?"; line "Photos start blurred. Can you spot the human faster than AI?"; countdown number in the centre; H / N keys below</td></tr>
+  <tr><td>Result → BECOME</td><td>10 s</td><td>Title "Now be the human the AI misses."; 3 rules; colour legend; countdown; "You have 60 seconds."</td></tr>
+</table>
+
+<h2>4. One colour system</h2>
+<table>
+  <tr><th>Colour</th><th>Meaning</th><th>Where</th></tr>
+  <tr><td><span class="sw" style="background:rgb(47,227,140)"></span>Green</td><td>Right / good</td><td>The player who answered right; "Fooled" in BECOME</td></tr>
+  <tr><td><span class="sw" style="background:rgb(255,59,59)"></span>Red</td><td>Wrong / bad</td><td>The player who answered wrong; "AI sees you" in BECOME; timer at ≤ 10 s</td></tr>
+  <tr><td><span class="sw" style="background:rgb(255,176,32)"></span>Amber</td><td>Unsure</td><td>"Unsure" in BECOME (confidence 0.3–0.7)</td></tr>
+  <tr><td><span class="sw" style="background:#888"></span>Grey</td><td>Nobody / loading</td><td>"Nobody in frame"; model loading</td></tr>
+</table>
+<ul><li>The old blue was removed.</li></ul>
+
+<h2>5. Visual hierarchy</h2>
+<h3>Start screen</h3>
+<ul>
+  <li>Removed: labels that pulled attention (LOCKED IN, YOUR TURN), the all-visitors totals line, the scan line.</li>
+  <li>Order: tagline "Spot the Human · You vs AI" → headline "Can you spot a human better than AI?" → subtitle → definition "Before you start: a human counts as a real body, or part of one, even hidden." → PRESS ANY KEY TO START (definition and start prompt swapped places).</li>
+</ul>
+<h3>Question screen</h3>
+<ul>
+  <li>The AI's status stays hidden until the visitor answers (the old "LOCKED IN" gave the answer away). While waiting it only says "Thinking...".</li>
+  <li>H / N keys are hidden after answering.</li>
+  <li>The reveal shows "Correct answer: …" and "AI confidence when it answered: …".</li>
+</ul>
+<h3>Reveal list (one column per player)</h3>
+<ul>
+  <li>Small labels removed; only the content stays: choice, time, points, speed bonus.</li>
+  <li>The whole column is coloured by result: green if right, red if wrong.</li>
+  <li>Even spacing on every line (3.4u), the same for right and wrong lists.</li>
+</ul>
+<h3>Result screen</h3>
+<ul>
+  <li>"You X : AI Y", with correct count and average time below.</li>
+  <li>Photos grouped as Only you right / Only AI right / Same result.</li>
+</ul>
+<h3>BECOME screen</h3>
+<ul>
+  <li>Status heading at the top; timer "Time N" moved to the top-right corner (fixes the overlap with the title).</li>
+  <li>Removed: the instruction line, the HUMANS DETECTED count, the scan line.</li>
+  <li>Side panel: Human confidence (large %) and "AI thinks you are" (first row medium, the rest small).</li>
+</ul>
+
+<h2>6. Typography</h2>
+<ul>
+  <li><b>Figtree</b> everywhere (replacing the old heading and mono fonts).</li>
+  <li>Only <b>3 sizes × 2 weights</b>:
+    <table>
+      <tr><th>Size</th><th>Value</th><th>Used for</th></tr>
+      <tr><td>L</td><td>4.4u</td><td>Titles, scores, countdown numbers</td></tr>
+      <tr><td>M</td><td>2.4u</td><td>Body text, keys, lists</td></tr>
+      <tr><td>S</td><td>1.6u</td><td>Notes, labels</td></tr>
+    </table>
+    Weights: Regular 400, Bold 600. Text colour in 3 opacity levels (100% / 75% / 55%). <code>u = min(width, height × 16/9) / 100</code>.
+  </li>
+  <li>Only PRESS ANY KEY TO START is all caps with letter spacing; everything else is sentence case ("1/3 Spot", "Photo 1/10", "Space", "Enter", "sec").</li>
+  <li>Key boxes always use size M; BECOME key hints wrap instead of shrinking.</li>
+</ul>
+
+<h2>7. Designer mode (new)</h2>
+<table>
+  <tr><th>Key</th><th>What it does</th></tr>
+  <tr><td><code>`</code> (the key under Esc)</td><td>Open / close the page menu (17 pages)</td></tr>
+  <tr><td>↑ ↓ + Enter in the menu</td><td>Jump to the chosen page (filled with mock data)</td></tr>
+  <tr><td>← →</td><td>Previous / next page</td></tr>
+  <tr><td>Esc</td><td>Keep playing normally from the current page (doesn't go back to the start)</td></tr>
+</table>
+<ul>
+  <li>Timers are frozen in designer mode, so each page can be looked at slowly.</li>
+  <li>BECOME can be forced into its 4 states: AI sees you, Unsure, Fooled, Nobody in frame (no camera needed).</li>
+  <li>Mock data never goes into the totals or the photo archive.</li>
+  <li>Small tag in the bottom-right: <code>Designer n/17 · ` menu · Esc play from here</code>.</li>
+</ul>
+
+<h2>8. Other fixes</h2>
+<ul>
+  <li><b>Browser cache:</b> <code>index.html</code> loads <code>sketch.js?v=&lt;timestamp&gt;</code> each time, so the latest version always runs.</li>
+  <li>Running locally: in the project folder run <code>python3 -m http.server 8765</code>, then open <code>http://localhost:8765</code>.</li>
+</ul>
+
+<div class="note">
+  <b>Known limits</b><br>
+  · <b>Mannequins:</b> COCO-SSD is a fixed "person" detector with no prompt to change. It sees realistic mannequins as people. That's a limit of the model, not a bug in the code.<br>
+  · <b>Webcam:</b> the built-in preview browser can't use the camera, so BECOME was only checked through designer mode's forced states. The real webcam needs a test in Chrome.
+</div>
+
+</body>
+</html>
