@@ -10,15 +10,15 @@
     /* Test mode (admin key T) */
     #test {
       position: fixed; inset: 0; overflow: auto; padding: 32px; box-sizing: border-box;
-      background: #0b0b0d; color: #fff; font: 400 20px "JetBrains Mono", monospace;
+      background: #0b0b0d; color: #fff; font: 400 20px "Figtree", sans-serif;
     }
-    #test h1 { font: 500 32px "Space Grotesk", sans-serif; margin: 0 0 8px; }
+    #test h1 { font: 600 32px "Figtree", sans-serif; margin: 0 0 8px; }
     #test table { border-collapse: collapse; margin-top: 16px; }
     #test th, #test td { text-align: left; padding: 6px 32px 6px 0; border-bottom: 1px solid #333; }
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500&family=Space+Grotesk:wght@300;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@300;400;500;600&display=swap" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/p5@1.11.1/lib/p5.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/ml5@1.2.1/dist/ml5.min.js"></script>
   <!-- ml5 already bundles TensorFlow.js; share it with COCO-SSD instead of loading a second copy -->
@@ -28,6 +28,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 </head>
 <body>
-  <script src="sketch.js"></script>
+  <!-- Always load the latest sketch.js (a unique URL each time, so the browser can't use an old cached copy) -->
+  <script>document.write('<script src="sketch.js?v=' + Date.now() + '"><\/script>');</script>
 </body>
 </html>
