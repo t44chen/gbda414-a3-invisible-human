@@ -1,6 +1,6 @@
 // Spot the Human: GBDA 414 Group 1, A3
 // 1 SPOT: visitor and AI judge the same photos (COCO-SSD).
-// 2 BECOME: visitor tries to make the AI stop seeing them and fills a photo wall (COCO-SSD + ml5 bodyPose).
+// 2 BECOME: visitor stays in view (checked by ml5 bodyPose) and tries to make COCO-SSD stop seeing them, filling a photo wall.
 // 3 CONTRIBUTE: with consent, each photo on the wall becomes a future question.
 // The A2 version is kept in /a2/.
 
@@ -11,11 +11,19 @@ const HUMANS_PER_ROUND = 5; // the rest are no-human photos
 const VISITOR_PER_ROUND = 2; // newest visitor photos per round (at most)
 const AI_WRONG_SLOTS = 4; // photos the AI got wrong before, per round (at most, if others are available)
 const CLEAR_MS = 5000; // blurred -> clear
-const AI_DELAY = 1500; // AI "thinking" time
+const BECOME_INTRO_MS = 10000; // BECOME rules + countdown before the camera game
+const COUNTDOWN_MS = 5000; // H / N instructions + 5, 4, 3, 2, 1 before the first photo
 const AI_HUMAN = 0.5; // person score at or above this -> AI says HUMAN
+// The AI watches the same photo the visitor sees, going from blurred to clear over CLEAR_MS.
+// It looks once every AI_STEP_MS: as soon as it sees a human it answers HUMAN; if it never
+// does, it answers NO HUMAN once the photo is fully clear.
+const AI_STEP_MS = 500;
+// One rule for both players. Right: RIGHT_POINTS plus a speed bonus (SPEED_BONUS for an instant
+// answer, falling to 0 at CLEAR_MS). Wrong: WRONG_POINTS. Time = visitor's key press /
+// AI's measured COCO-SSD run time.
 const RIGHT_POINTS = 100;
+const SPEED_BONUS = 100;
 const WRONG_POINTS = -50;
-const SPEED_BONUS = 100; // for an instant answer, falling to 0 at CLEAR_MS
 const REVEAL_MS = 8000; // next photo by itself after this
 const IDLE_MS = 30000; // no input -> start screen
 const BECOME_MS = 60000; // time limit in front of the webcam
@@ -28,11 +36,10 @@ const BG_PHOTO_MS = 10000; // start screen: time per background photo
 const BG_PHOTO_ALPHA = 0.14; // start screen: background photo opacity
 const PHOTO_MAX = 1400; // photos are scaled down to this many pixels in memory
 
-// SPOT reveal colours (BECOME keeps its own red / amber / green)
-const SPOT_COLORS = {
-  human: [47, 227, 140], // #2fe38c
-  nohuman: [59, 155, 255], // #3b9bff
-};
+// One colour rule for the whole game: green = you did well, red = you didn't, grey = neutral.
+// SPOT reveal: green = the visitor was right, red = wrong. BECOME: see STATES below.
+const GOOD = [47, 227, 140]; // #2fe38c
+const BAD = [255, 59, 59]; // #ff3b3b
 
 // Webcam detection (same as A2)
 const HIGH = 0.7; // score at or above this -> DETECTED (red)
@@ -40,13 +47,24 @@ const LOW = 0.3; // score below this -> UNDETECTED (green)
 const MARGIN = 0.05; // hysteresis: score must move back this far to leave a state
 const SMOOTHING = 0.5; // 0..1, higher = faster score changes
 const KP_MIN = 0.3; // keypoint confidence that counts as "seen"
+// BECOME: stepping out of the camera is not fooling the AI, so the visitor must still be there.
+// Two checks, either one is enough:
+// 1. The pose model sees at least PRESENT_KP keypoints at PRESENT_CONF or above.
+// 2. Not AI: the camera image differs from a saved photo of the EMPTY zone (admin key B, twice).
+//    This still works when the visitor hides their face and body from the pose model.
+const PRESENT_KP = 2;
+const PRESENT_CONF = 0.3;
+const ROOM_W = 64; // the empty-zone comparison uses a tiny grey copy of the camera image
+const ROOM_H = 48;
+const ROOM_PIXEL_DIFF = 35; // grey levels (0-255) a pixel must change by to count as changed
+const ROOM_CHANGED = 0.12; // share of changed pixels that means someone is in the zone
 const POSE_EVERY = 2; // run bodyPose once every N COCO detections
 const DETECT_GAP = 30; // ms pause between detections so drawing stays smooth
 const SHOW_SKELETON = true; // draw the bodyPose skeleton over the video
 const THINKS_MIN = 0.15; // lowest score listed under "AI thinks you are"
 
 const DEFINITION = [
-  "HUMAN = a real human body, or part of one, in the photo, even if covered or hidden.",
+  "Human = a real human body, or part of one, in the photo, even if covered or hidden.",
   "Not human: reflections, shadows, screens, statues, skeletons, mannequins.",
 ];
 
@@ -67,24 +85,31 @@ const PARTS = [
 ];
 
 const STATES = {
-  LOADING: { label: "LOADING MODELS", accent: [150, 150, 160] },
-  DETECTED: { label: "HUMAN DETECTED", accent: [255, 59, 59] }, // #ff3b3b
-  UNSURE: { label: "UNSURE", accent: [255, 176, 32] }, // #ffb020
-  UNDETECTED: { label: "UNDETECTED", accent: [47, 227, 140] }, // #2fe38c
+  LOADING: { label: "Loading models", accent: [150, 150, 160] },
+  DETECTED: { label: "Human detected", accent: BAD },
+  UNSURE: { label: "Unsure", accent: [255, 176, 32] }, // #ffb020
+  UNDETECTED: { label: "Undetected", accent: GOOD },
 };
 
 // Same rule, shorter, for the start screen
 const DEFINITION_SHORT = [
-  "Human = a real body, or part of one, even hidden.",
+  "Before you start: a human counts as a real body, or part of one, even hidden.",
   "Not reflections, shadows, screens, statues, skeletons, mannequins.",
 ];
 
 // ---------- Visual style ----------
 const BG = [11, 11, 13]; // #0b0b0d
-const HEAD = '"Space Grotesk", sans-serif';
-const MONO = '"JetBrains Mono", monospace';
+// Type scale: one typeface (Figtree), three sizes, two weights. Every text uses these.
+// Sizes are in u (1u = 1% of the largest 16:9 area). At 1440 x 810: L 63px, M 35px, S 23px.
+const T = { L: 4.4, M: 2.4, S: 1.6 };
+const REGULAR = 400;
+const BOLD = 600;
+// Text colour levels: primary, secondary, tertiary
+const TEXT = { primary: "#fff", secondary: "rgba(255,255,255,0.75)", tertiary: "rgba(255,255,255,0.55)" };
+// One typeface everywhere (Figtree). HEAD and MONO are kept as names for the two roles.
+const HEAD = '"Figtree", sans-serif';
+const MONO = HEAD;
 const FADE_MS = 100; // colour fade time constant (~300 ms to settle)
-const SCAN_MS = 5000; // time for the scan line to cross the video
 
 const SKELETON = [
   ["left_shoulder", "right_shoulder"],
@@ -113,7 +138,7 @@ let accent = STATES.LOADING.accent.slice(); // current (fading) state colour
 let shownScore = 0; // eased score for the confidence bar
 let view; // where the video or photo sits on screen: {x, y, w, h, s}
 
-let stage = "START"; // START, SPOT, RESULT, BECOME, WALL, CONSENT, LABEL, SAVING, MESSAGE, TEST
+let stage = "START"; // START, COUNTDOWN, SPOT, RESULT, BECOME_INTRO, BECOME, WALL, CONSENT, LABEL, SAVING, MESSAGE, TEST
 let stageStart = 0;
 let lastInput = 0;
 let loadError = "";
@@ -129,14 +154,19 @@ let seenOnce = false; // BECOME: the AI has seen the visitor at least once
 let notYetUntil = 0;
 let lastCapture = -Infinity;
 let wall = []; // captured canvases, in memory only; null once reviewed
+let wallIsMock = false; // designer mode filled the wall with library photos: never archive them
 let reviewAt = 0; // CONTRIBUTE: index of the photo being reviewed
 let savedCount = 0;
 let failedCount = 0;
 
 // ---------- Browser storage ----------
-let totals = readStore("spot-totals", { humans: 0, ai: 0 });
+let totals = readStore("spot-totals-v3", { humans: 0, ai: 0, photos: 0 }); // points / photos
 let stats = readStore("spot-stats", {}); // photo id -> {shown, visitorCorrect, aiCorrect}
-let aiCache = readStore("spot-ai", {}); // photo id -> COCO-SSD person score
+// v2: judged on the same blurred-to-clear photo as the visitor (v1 saw only the clear photo)
+let emptyRoom = readStore("spot-empty-room", null); // grey pixels of the empty zone, or null
+let roomChanged = 0; // share of pixels that differ from the empty zone right now
+let aiCache = readStore("spot-ai-v2", {}); // photo id -> COCO-SSD person score when it answered
+let aiTime = readStore("spot-ai-ms-v2", {}); // photo id -> ms from photo shown to AI answer
 
 function readStore(name, fallback) {
   try {
@@ -207,10 +237,9 @@ function setup() {
   // Canvas text doesn't trigger web font downloads on its own
   for (const f of [
     `300 20px ${HEAD}`,
+    `400 20px ${HEAD}`,
     `500 20px ${HEAD}`,
-    `300 20px ${MONO}`,
-    `400 20px ${MONO}`,
-    `500 20px ${MONO}`,
+    `600 20px ${HEAD}`,
   ]) {
     document.fonts.load(f);
   }
@@ -233,19 +262,23 @@ function setup() {
         }),
         loadLibrary().catch((err) => {
           console.warn(err);
-          loadError = "PHOTO LIBRARY NOT FOUND (images/manifest.json)";
+          loadError = "Photo library not found (images/manifest.json)";
         }),
         loadVisitorPhotos().catch((err) => console.warn(err)),
       ]),
     )
-    .then(([m]) => {
+    .then(async ([m]) => {
       cocoModel = m;
+      // The first run compiles GPU shaders; do it now so it isn't counted as the AI's answer time
+      const warm = document.createElement("canvas");
+      warm.width = warm.height = 300;
+      await m.detect(warm).catch(() => {});
       state = "UNDETECTED";
       detectLoop();
     })
     .catch((err) => {
       console.warn(err);
-      loadError = "AI MODELS FAILED TO LOAD. CHECK THE INTERNET, THEN RELOAD.";
+      loadError = "AI models failed to load. Check the internet, then reload.";
     });
 }
 
@@ -276,6 +309,8 @@ async function detectLoop() {
       topScore = lerp(topScore, best, SMOOTHING);
       state = nextState(state, topScore);
 
+      if (emptyRoom) roomChanged = changedShare(greyFrame(), emptyRoom);
+
       if (tick++ % POSE_EVERY === 0) {
         const poses = await bodyPose.detect(video);
         keypoints = poses.length ? poses[0].keypoints : [];
@@ -285,6 +320,36 @@ async function detectLoop() {
     }
   }
   setTimeout(detectLoop, DETECT_GAP);
+}
+
+// Tiny grey copy of the camera image. Each pixel is stored relative to the image's average
+// brightness, so the camera adjusting its exposure doesn't count as a change.
+let roomCanvas = null;
+function greyFrame() {
+  roomCanvas ??= Object.assign(document.createElement("canvas"), { width: ROOM_W, height: ROOM_H });
+  const ctx = roomCanvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(video.elt, 0, 0, ROOM_W, ROOM_H);
+  const d = ctx.getImageData(0, 0, ROOM_W, ROOM_H).data;
+  const grey = [];
+  for (let i = 0; i < d.length; i += 4)
+    grey.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+  const mean = grey.reduce((a, b) => a + b, 0) / grey.length;
+  return grey.map((g) => round(g - mean));
+}
+
+function changedShare(now, empty) {
+  if (now.length !== empty.length) return 0;
+  let n = 0;
+  for (let i = 0; i < now.length; i++) if (abs(now[i] - empty[i]) > ROOM_PIXEL_DIFF) n++;
+  return n / now.length;
+}
+
+// Admin: photograph the empty zone (camera fixed, nobody in view)
+function saveEmptyRoom() {
+  if (video.elt.readyState < 2) return showToast("Camera not ready");
+  emptyRoom = greyFrame();
+  writeStore("spot-empty-room", emptyRoom);
+  showToast("Empty zone saved");
 }
 
 // Thresholds with hysteresis: entering a state uses HIGH/LOW, leaving it needs an extra MARGIN
@@ -320,17 +385,44 @@ async function loadPhoto(p) {
   }
 }
 
-// COCO-SSD person score for a photo, cached so each photo is only judged once
-async function judgePhoto(p, fresh = false) {
-  if (!fresh && aiCache[p.id] !== undefined) return aiCache[p.id];
+// The AI's answer for a photo: person score when it answered, and the time from the photo
+// appearing to its answer. Cached so each photo is only judged once; a photo already being
+// judged (by the preloader) is not judged twice at the same time.
+const judging = {};
+function judgePhoto(p, fresh = false) {
+  if (!fresh && aiCache[p.id] !== undefined && aiTime[p.id] !== undefined)
+    return Promise.resolve({ score: aiCache[p.id], ms: aiTime[p.id] });
+  if (!fresh && judging[p.id]) return judging[p.id];
+  const job = watchPhoto(p).finally(() => delete judging[p.id]);
+  judging[p.id] = job;
+  return job;
+}
+
+// Plays the visitor's blurred-to-clear photo to the AI, one look every AI_STEP_MS.
+// Answer time = when it looked + how long that detection really took.
+async function watchPhoto(p) {
   await loadPhoto(p);
-  const preds = await cocoModel.detect(p.canvas, 20, 0.05);
-  const score = preds
-    .filter((d) => d.class === "person")
-    .reduce((m, d) => max(m, d.score), 0);
+  let score = 0;
+  let ms = 0;
+  for (let t = 0; t <= CLEAR_MS; t += AI_STEP_MS) {
+    const input = blurredCopy(p.canvas, blurAt(t));
+    const t0 = performance.now();
+    const preds = await cocoModel.detect(input, 20, 0.05);
+    ms = t + (performance.now() - t0);
+    score = preds
+      .filter((d) => d.class === "person")
+      .reduce((m, d) => max(m, d.score), 0);
+    if (score >= AI_HUMAN) break; // sees a human: answers now
+  }
   aiCache[p.id] = score;
-  writeStore("spot-ai", aiCache);
-  return score;
+  aiTime[p.id] = ms;
+  writeStore("spot-ai-v2", aiCache);
+  writeStore("spot-ai-ms-v2", aiTime);
+  return { score, ms };
+}
+
+function secs(ms) {
+  return (ms / 1000).toFixed(2) + " sec";
 }
 
 function aiAnswer(score) {
@@ -338,7 +430,7 @@ function aiAnswer(score) {
 }
 
 function says(answer) {
-  return answer === "human" ? "HUMAN" : "NO HUMAN";
+  return answer === "human" ? "Human" : "No human";
 }
 
 function statOf(p) {
@@ -406,9 +498,8 @@ function startRound() {
   const photos = pickRound();
   if (!photos.length) return showToast("No photos in the library");
   game = { photos, index: -1, you: 0, ai: 0, results: [], q: null };
-  go("SPOT");
-  nextQuestion();
-  preloadRound(game);
+  go("COUNTDOWN");
+  preloadRound(game); // the AI gets the photos ready during the countdown
 }
 
 async function preloadRound(g) {
@@ -431,7 +522,9 @@ async function nextQuestion() {
   g.q = q;
   try {
     await loadPhoto(q.photo);
-    q.score = await judgePhoto(q.photo);
+    const judged = await judgePhoto(q.photo);
+    q.score = judged.score;
+    q.aiMs = judged.ms;
   } catch (err) {
     console.warn("Skipped photo", q.photo.id, err);
     if (game === g && g.q === q) nextQuestion();
@@ -446,7 +539,7 @@ function answerQuestion(answer) {
   const q = game.q;
   q.answer = answer;
   q.time = millis() - q.start;
-  q.phase = "wait"; // until the AI has had its thinking time
+  q.phase = "wait"; // until the AI has answered too
 }
 
 function revealQuestion() {
@@ -457,11 +550,12 @@ function revealQuestion() {
   q.ai = aiAnswer(q.score);
   q.youRight = q.answer === q.photo.answer;
   q.aiRight = q.ai === q.photo.answer;
-  q.points = q.youRight
-    ? RIGHT_POINTS + round(SPEED_BONUS * max(0, 1 - q.time / CLEAR_MS))
-    : WRONG_POINTS;
-  g.you += q.points;
-  g.ai += q.aiRight ? RIGHT_POINTS : WRONG_POINTS;
+  // Same rule for both players
+  // Same rule for both players
+  q.you = scoreAnswer(q.youRight, q.time);
+  q.aiPts = scoreAnswer(q.aiRight, q.aiMs);
+  g.you += q.you.total;
+  g.ai += q.aiPts.total;
   g.results.push(q);
 
   const s = statOf(q.photo);
@@ -469,6 +563,12 @@ function revealQuestion() {
   if (q.youRight) s.visitorCorrect++;
   s.aiCorrect = q.aiRight;
   writeStore("spot-stats", stats);
+}
+
+function scoreAnswer(right, ms) {
+  if (!right) return { total: WRONG_POINTS, bonus: 0 };
+  const bonus = round(SPEED_BONUS * max(0, 1 - ms / CLEAR_MS));
+  return { total: RIGHT_POINTS + bonus, bonus };
 }
 
 function reaction(q) {
@@ -486,9 +586,13 @@ function finishRound() {
     goStart();
     return showToast("The photos could not be loaded");
   }
-  totals.humans += game.you;
-  totals.ai += game.ai;
-  writeStore("spot-totals", totals);
+  if (!game.mock) {
+    // A round that started from designer mode has made-up points in it: not counted
+    totals.humans += game.you;
+    totals.ai += game.ai;
+    totals.photos += game.results.length;
+    writeStore("spot-totals-v3", totals);
+  }
   go("RESULT");
 }
 
@@ -502,6 +606,7 @@ function startBecome() {
   notYetUntil = 0;
   lastCapture = -Infinity;
   wall = [];
+  wallIsMock = false;
   go("BECOME");
 }
 
@@ -518,9 +623,30 @@ function snapFrame() {
   return c;
 }
 
-// Green right now, and seen before (so an empty zone doesn't count as fooling the AI)
+// Is the visitor still in front of the camera? Checked by a second model (MoveNet pose),
+// independent of the COCO-SSD person detector the visitor is trying to fool.
+function inFrame() {
+  if (designer.on && designer.force) return FORCED[designer.force].here;
+  const poseSeesYou =
+    keypoints.filter((k) => k.confidence >= PRESENT_CONF).length >= PRESENT_KP;
+  const zoneNotEmpty = emptyRoom !== null && roomChanged >= ROOM_CHANGED;
+  return poseSeesYou || zoneNotEmpty;
+}
+
+// Fooled = the visitor is visibly in the frame, yet the person detector says no human.
+// An empty frame is the AI being right, not fooled.
 function isFooled() {
-  return seenOnce && state === "UNDETECTED";
+  return inFrame() && state === "UNDETECTED";
+}
+
+// Undetected only because nobody is there
+function emptyFrame() {
+  return state === "UNDETECTED" && !inFrame();
+}
+
+function becomeLabel() {
+  if (emptyFrame()) return "Nobody in frame";
+  return STATES[state].label;
 }
 
 // Adds the current webcam frame to the photo wall, only while green
@@ -561,6 +687,15 @@ async function saveContribution(answer) {
   const current = wall;
   go("SAVING");
   let ok = false;
+  if (wallIsMock) {
+    // Designer-mode placeholder: go through the flow without saving anything
+    await new Promise((r) => setTimeout(r, 400));
+    if (wall === current) {
+      savedCount++;
+      nextReview();
+    }
+    return;
+  }
   try {
     const blob = await new Promise((r) =>
       current[reviewAt].toBlob(r, "image/jpeg", 0.92),
@@ -583,9 +718,19 @@ async function saveContribution(answer) {
 function onKey(e) {
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return; // leaves Cmd+R etc. alone
   if (["Shift", "CapsLock", "Tab", "Fn"].includes(e.key)) return;
-  const k = e.key.toLowerCase();
-  if (k === " ") e.preventDefault();
+  // The backquote key by position, so it works with any keyboard layout or input method
+  const k = e.code === "Backquote" ? "`" : e.key.toLowerCase();
+  if (k === " " || k.startsWith("arrow")) e.preventDefault();
   lastInput = millis();
+
+  // Designer mode comes first, on every screen
+  if (k === "`" && !designer.on) {
+    designer.on = true;
+    designer.menu = true;
+    designer.pick = designer.page;
+    return;
+  }
+  if (designer.on) return designerKey(k);
 
   if (stage === "TEST") {
     if (k === "t" || k === "escape") closeTest();
@@ -595,7 +740,7 @@ function onKey(e) {
 
   if (stage === "START") {
     if (state === "LOADING") return;
-    if ("tedrx".includes(k)) adminKey(k);
+    if ("tedrxb".includes(k)) adminKey(k);
     else startRound();
   } else if (stage === "SPOT") {
     const q = game.q;
@@ -603,7 +748,7 @@ function onKey(e) {
     else if (q.phase === "ask" && k === "n") answerQuestion("nohuman");
     else if (q.phase === "reveal" && k === " ") nextQuestion();
   } else if (stage === "RESULT") {
-    startBecome();
+    go("BECOME_INTRO");
   } else if (stage === "BECOME") {
     if (k === " ") capturePhoto();
     else if (k === "enter") endBecome();
@@ -620,24 +765,26 @@ function onKey(e) {
 function adminKey(k) {
   if (k === "t") return runTest();
   if (k === "e") return exportPhotos();
-  // D, R and X destroy data, and visitors press "any key" here: ask for a second press
+  // D, R, X and B change saved data, and visitors press "any key" here: ask for a second press
   if (pending.key !== k || millis() > pending.until) {
-    const ms = k === "x" ? 3000 : 4000;
+    const ms = k === "x" ? 3000 : k === "b" ? 10000 : 4000; // B: time to walk out of view
     pending = { key: k, until: millis() + ms };
     const ask = {
       d: "Delete the newest visitor photo? Press D again",
       r: "Reset all scores and stats? Press R again",
-      x: "Delete ALL visitor photos? Press X again",
+      x: "Delete all visitor photos? Press X again",
+      b: "Step out of the camera view, then press B again to save the empty zone",
     };
     return showToast(ask[k], ms);
   }
   pending = { key: "", until: 0 };
-  if (k === "d") deleteNewest();
+  if (k === "b") saveEmptyRoom();
+  else if (k === "d") deleteNewest();
   else if (k === "x") clearArchive();
   else {
-    totals = { humans: 0, ai: 0 };
+    totals = { humans: 0, ai: 0, photos: 0 };
     stats = {};
-    writeStore("spot-totals", totals);
+    writeStore("spot-totals-v3", totals);
     writeStore("spot-stats", stats);
     showToast("Scores and stats reset");
   }
@@ -651,8 +798,10 @@ async function deleteNewest() {
     visitorPhotos = visitorPhotos.filter((v) => v !== p);
     delete stats[p.id];
     delete aiCache[p.id];
+    delete aiTime[p.id];
     writeStore("spot-stats", stats);
-    writeStore("spot-ai", aiCache);
+    writeStore("spot-ai-v2", aiCache);
+    writeStore("spot-ai-ms-v2", aiTime);
     showToast("Newest visitor photo deleted");
   } catch (err) {
     console.warn(err);
@@ -665,11 +814,12 @@ async function clearArchive() {
   try {
     await dbRun("readwrite", (s) => s.clear());
     visitorPhotos = [];
-    for (const data of [stats, aiCache])
+    for (const data of [stats, aiCache, aiTime])
       for (const id of Object.keys(data))
         if (id.startsWith("visitor:")) delete data[id];
     writeStore("spot-stats", stats);
-    writeStore("spot-ai", aiCache);
+    writeStore("spot-ai-v2", aiCache);
+    writeStore("spot-ai-ms-v2", aiTime);
     showToast("Archive cleared");
   } catch (err) {
     console.warn(err);
@@ -691,6 +841,7 @@ async function exportPhotos() {
         answer: p.answer,
         created: p.created,
         aiScore: aiCache[p.id] ?? null,
+        aiMs: aiTime[p.id] ?? null,
         ...(stats[p.id] || {}),
       });
     }
@@ -722,7 +873,7 @@ async function runTest() {
   for (const p of library) {
     let cells;
     try {
-      const score = await judgePhoto(p, true);
+      const { score } = await judgePhoto(p, true);
       if (!box.isConnected) break;
       const ok = aiAnswer(score) === p.answer;
       statOf(p).aiCorrect = ok;
@@ -732,12 +883,12 @@ async function runTest() {
         says(p.answer),
         says(aiAnswer(score)),
         floor(score * 100) + "%", // rounded down so 49.9% never reads as 50%
-        ok ? "AI CORRECT" : "AI FOOLED",
+        ok ? "AI correct" : "AI fooled",
       ];
     } catch (err) {
       console.warn(p.file, err);
       failed++;
-      cells = [says(p.answer), "-", "-", "COULD NOT LOAD"];
+      cells = [says(p.answer), "-", "-", "Could not load"];
     }
     p.canvas = null; // free memory
     const row = box.querySelector("table").insertRow();
@@ -754,6 +905,211 @@ function closeTest() {
   goStart();
 }
 
+// ---------- Designer mode ----------
+// Press ` (backquote, top-left key) on any screen. Jump to any page with fake data, without
+// playing. Timers are frozen and game keys are off while it is on.
+//   ` menu on / off    up / down + Enter: open a page    left / right: previous / next page
+//   Esc: leave designer mode and keep playing from the page on screen
+// Fake data never reaches the saved scores or the archive (game.mock, wallIsMock).
+let designer = { on: false, menu: false, page: 0, pick: 0, force: null };
+
+// BECOME looks the designer can force without a camera: state, confidence, in view or not
+const FORCED = {
+  seen: { state: "DETECTED", score: 0.86, here: true, thinks: [["person", 0.86]] },
+  unsure: { state: "UNSURE", score: 0.52, here: true, thinks: [["person", 0.52], ["chair", 0.21]] },
+  fooled: { state: "UNDETECTED", score: 0.12, here: true, thinks: [["teddy bear", 0.34], ["person", 0.12]] },
+  empty: { state: "UNDETECTED", score: 0.02, here: false, thinks: [] },
+};
+
+const PAGES = [
+  ["Start screen", () => goStart()],
+  ["Spot: countdown", async () => { await mockGame(); go("COUNTDOWN"); }],
+  ["Spot: question (blurred)", async () => { await mockGame(); mockAsk("ask"); }],
+  ["Spot: waiting for the AI", async () => { await mockGame(); mockAsk("wait"); }],
+  ["Spot: reveal, you right", async () => { await mockGame(); mockReveal(true, false); }],
+  ["Spot: reveal, you wrong", async () => { await mockGame(); mockReveal(false, true); }],
+  ["Spot: round result", async () => { await mockGame(); mockResult(); }],
+  ["Become: intro", () => go("BECOME_INTRO")],
+  ["Become: live camera", () => mockBecome(null)],
+  ["Become: AI sees you", () => mockBecome("seen")],
+  ["Become: unsure", () => mockBecome("unsure")],
+  ["Become: fooled", () => mockBecome("fooled")],
+  ["Become: nobody in frame", () => mockBecome("empty")],
+  ["Contribute: photo wall", async () => { await mockWall(); go("WALL"); }],
+  ["Contribute: consent", async () => { await mockWall(); go("CONSENT"); }],
+  ["Contribute: label", async () => { await mockWall(); go("LABEL"); }],
+  ["End message", () => showMessage("3 photos added to the archive.", "Thank you for playing!")],
+];
+
+async function openPage(i) {
+  designer.page = (i + PAGES.length) % PAGES.length;
+  designer.pick = designer.page;
+  designer.menu = false;
+  designer.force = null;
+  // Esc while a page is still loading waits for it (see leaveDesigner)
+  designer.opening = Promise.resolve(PAGES[designer.page][1]()).catch((err) => {
+    console.warn(err);
+    showToast("This page needs the photo library");
+  });
+  await designer.opening;
+}
+
+function designerKey(k) {
+  if (k === "`") designer.menu = !designer.menu;
+  else if (k === "escape") leaveDesigner(); else if (designer.menu && k === "arrowup") designer.pick = (designer.pick + PAGES.length - 1) % PAGES.length;
+  else if (designer.menu && k === "arrowdown") designer.pick = (designer.pick + 1) % PAGES.length;
+  else if (designer.menu && k === "enter") openPage(designer.pick);
+  else if (k === "arrowleft") openPage(designer.page - 1);
+  else if (k === "arrowright") openPage(designer.page + 1);
+}
+
+// Esc: designer mode off, and the game carries on from the page on screen.
+// Timers start again from now (they were frozen), so nothing jumps ahead.
+async function leaveDesigner() {
+  await designer.opening;
+  if (!designer.on) return;
+  designer = { on: false, menu: false, page: designer.page, pick: designer.page, force: null };
+  const now = millis();
+  stageStart = now;
+  lastInput = now;
+  if (stage === "SPOT" && game?.q) {
+    if (game.q.phase === "reveal") game.q.revealAt = now;
+    else {
+      // A made-up question: replace it with the real one (real AI answer, fresh blur)
+      game.index--;
+      nextQuestion();
+    }
+  }
+  if (stage === "BECOME") {
+    lastCapture = -Infinity;
+    seenOnce = false;
+  }
+}
+
+// Library photos of each kind, loaded
+async function mockPhotos(n = PHOTOS_PER_ROUND) {
+  const humans = library.filter((p) => p.answer === "human");
+  const none = library.filter((p) => p.answer === "nohuman");
+  const photos = [];
+  for (let i = 0; photos.length < n && (i < humans.length || i < none.length); i++) {
+    if (humans[i]) photos.push(humans[i]);
+    if (none[i] && photos.length < n) photos.push(none[i]);
+  }
+  if (!photos.length) throw new Error("no library photos");
+  for (const p of photos) await loadPhoto(p);
+  return photos;
+}
+
+async function mockGame() {
+  const photos = await mockPhotos();
+  game = { photos, index: -1, you: 0, ai: 0, results: [], q: null, mock: true };
+}
+
+// A finished question with made-up times
+function mockQuestion(photo, youRight, aiRight, time = 1800, aiMs = 3200) {
+  const other = (a) => (a === "human" ? "nohuman" : "human");
+  const q = {
+    photo,
+    phase: "reveal",
+    start: millis() - CLEAR_MS,
+    revealAt: millis(),
+    answer: youRight ? photo.answer : other(photo.answer),
+    ai: aiRight ? photo.answer : other(photo.answer),
+    time,
+    aiMs,
+    youRight,
+    aiRight,
+  };
+  q.score = q.ai === "human" ? 0.78 : 0.04;
+  q.you = scoreAnswer(youRight, time);
+  q.aiPts = scoreAnswer(aiRight, aiMs);
+  return q;
+}
+
+function mockAsk(phase) {
+  game.index = 0;
+  const q = mockQuestion(game.photos[0], true, true);
+  q.phase = phase;
+  q.start = millis() - 1200; // still blurred
+  if (phase === "ask") q.answer = undefined;
+  else q.aiMs = 1e9; // keeps the AI "thinking"
+  game.q = q;
+  go("SPOT");
+}
+
+function mockReveal(youRight, aiRight) {
+  game.index = 0;
+  const q = mockQuestion(game.photos[0], youRight, aiRight);
+  game.q = q;
+  game.you = q.you.total + 240;
+  game.ai = q.aiPts.total + 180;
+  go("SPOT");
+}
+
+function mockResult() {
+  const pattern = [[1, 1], [1, 0], [1, 1], [0, 1], [1, 1], [1, 0], [1, 1], [0, 0], [1, 1], [1, 0]];
+  game.results = game.photos.map((p, i) =>
+    mockQuestion(p, !!pattern[i % 10][0], !!pattern[i % 10][1], 1500 + i * 300, 2500 + (i % 3) * 1000),
+  );
+  game.you = game.results.reduce((s, q) => s + q.you.total, 0);
+  game.ai = game.results.reduce((s, q) => s + q.aiPts.total, 0);
+  game.q = game.results.at(-1);
+  game.index = game.photos.length;
+  go("RESULT");
+}
+
+function mockBecome(force) {
+  startBecome();
+  designer.force = force;
+  if (force) {
+    seenOnce = true;
+    wall = [];
+  }
+}
+
+// Applied every frame on a forced BECOME page (the live detection would overwrite it)
+function applyForce() {
+  const f = FORCED[designer.force];
+  state = f.state;
+  topScore = f.score;
+  thinks = f.thinks.map(([name, score]) => ({ name, score }));
+  people = [];
+}
+
+async function mockWall() {
+  const photos = await mockPhotos(4);
+  wall = photos.map((p) => p.canvas);
+  wallIsMock = true;
+  reviewAt = savedCount = failedCount = 0;
+}
+
+function drawDesigner(u) {
+  if (!designer.on) return;
+  // Page tag, bottom right
+  type(`Designer ${designer.page + 1}/${PAGES.length} · \` menu · Esc play from here`, width - 3 * u, height - 2.5 * u, {
+    size: T.S * u,
+    align: "right",
+    color: TEXT.tertiary,
+  });
+  if (!designer.menu) return;
+
+  background(...BG);
+  const line = 2.5 * u;
+  const top = (height - line * PAGES.length) / 2 + line;
+  heading("Designer mode", (top - 4 * u) / height, T.M, u, { weight: BOLD });
+  PAGES.forEach(([label], i) => {
+    const picked = i === designer.pick;
+    type(`${i + 1}. ${label}`, width / 2 - 14 * u, top + i * line, {
+      size: T.S * u,
+      weight: picked ? BOLD : REGULAR,
+      color: picked ? css(GOOD) : i === designer.page ? TEXT.primary : TEXT.secondary,
+    });
+  });
+  heading("↑ ↓ choose · Enter open · ← → previous / next page · ` close · Esc play from this page", (top + PAGES.length * line + 1.5 * u) / height, T.S, u, {
+    color: TEXT.tertiary,
+  });
+}
+
 // ---------- Main loop ----------
 function draw() {
   const u = min(width, (height * 16) / 9) / 100; // 1% of the largest 16:9 area that fits
@@ -763,17 +1119,24 @@ function draw() {
   accent = accent.map((c, i) => c + (target[i] - c) * k);
   shownScore += (topScore - shownScore) * k;
 
-  updateStage(now);
+  if (designer.on) {
+    if (designer.force && stage === "BECOME") applyForce();
+  } else {
+    updateStage(now); // designer mode freezes every timer
+  }
   drawBackdrop();
   if (stage === "START") drawStart(u, now);
+  else if (stage === "COUNTDOWN") drawCountdown(u, now);
+  else if (stage === "BECOME_INTRO") drawBecomeIntro(u, now);
   else if (stage === "SPOT") drawSpot(u, now);
   else if (stage === "RESULT") drawResult(u);
   else if (stage === "BECOME") drawBecome(u, now);
   else if (stage === "WALL") drawWallReview(u);
   else if (stage === "CONSENT") drawConsent(u);
   else if (stage === "LABEL") drawLabel(u);
-  else if (stage === "SAVING") heading("Saving...", 0.45, 5, u, { weight: 500 });
+  else if (stage === "SAVING") heading("Saving...", 0.45, T.L, u, { weight: BOLD });
   else if (stage === "MESSAGE") drawMessage(u);
+  drawDesigner(u);
 }
 
 // Timers: idle return, reveal, webcam time limit
@@ -783,6 +1146,17 @@ function updateStage(now) {
     return;
   }
   if (stage === "START" || stage === "TEST") return;
+  if (stage === "BECOME_INTRO") {
+    if (now - stageStart >= BECOME_INTRO_MS) startBecome();
+    return;
+  }
+  if (stage === "COUNTDOWN") {
+    if (now - stageStart >= COUNTDOWN_MS) {
+      go("SPOT");
+      nextQuestion();
+    }
+    return;
+  }
 
   // Once the AI has seen the visitor they get the full time, even if they hide without pressing keys
   if (stage === "BECOME" && seenOnce) lastInput = now;
@@ -790,28 +1164,30 @@ function updateStage(now) {
 
   if (stage === "SPOT") {
     const q = game.q;
-    if (q.phase === "wait" && now - q.start >= AI_DELAY) revealQuestion();
+    if (q.phase === "wait" && now - q.start >= q.aiMs) revealQuestion();
     else if (q.phase === "reveal" && now - q.revealAt > REVEAL_MS) nextQuestion();
   } else if (stage === "BECOME") {
     if (now - stageStart > BECOME_MS) return endBecome();
-    if (state !== "UNDETECTED") seenOnce = true;
+    if (state !== "UNDETECTED" || inFrame()) seenOnce = true;
   } else if (stage === "WALL") {
     if (now - stageStart > WALL_MS) go("CONSENT");
   }
 }
 
-// BECOME: red / amber / green. SPOT reveal: green = human, blue = no human.
-// Grey elsewhere. Always shown with a text label.
+// Green = good for the visitor, red = bad, amber = unsure, grey = neutral.
+// BECOME: fooled / unsure / seen. SPOT reveal: the visitor's answer was right / wrong.
+// Always shown with a text label.
 function targetAccent() {
-  if (stage === "BECOME") return STATES[state].accent;
+  if (stage === "BECOME")
+    return emptyFrame() ? STATES.LOADING.accent : STATES[state].accent;
   if (stage === "SPOT" && game.q.phase === "reveal")
-    return SPOT_COLORS[game.q.photo.answer];
+    return game.q.youRight ? GOOD : BAD;
   return STATES.LOADING.accent;
 }
 
 // ---------- Screens ----------
 function heading(str, y, size, u, opts = {}) {
-  const o = { font: HEAD, weight: 300, align: "center", ...opts };
+  const o = { font: HEAD, weight: REGULAR, align: "center", ...opts };
   type(str, width / 2, y * height, {
     ...o,
     size: fitType(str, size * u, width * 0.92, o),
@@ -820,40 +1196,44 @@ function heading(str, y, size, u, opts = {}) {
 
 function stageTag(str, u) {
   type(str, 3 * u, height * 0.05, {
-    size: 1.8 * u,
-    spacing: 0.2 * u,
-    color: "rgba(255,255,255,0.75)",
+    size: T.S * u,
+    color: TEXT.secondary,
   });
 }
 
 // Row of key caps with labels, centred on cx
-function drawKeys(keys, cx, y, u, size = 2.2) {
-  const capO = { size: size * u, weight: 500 };
-  const labO = { size: size * u, weight: 400, spacing: 0.1 * u };
+// Row of key caps with labels, always at size M
+function drawKeys(keys, cx, y, u) {
+  const size = T.M;
+  const capO = { size: size * u, weight: BOLD };
+  const labO = { size: size * u, weight: REGULAR};
+  // Padding and gaps grow with the text, so big keys keep the same proportions as small ones
+  const pad = 0.9 * size * u;
+  const labGap = 0.55 * size * u;
   const widths = keys.map(([cap, label]) => [
-    typeWidth(cap, capO) + 2 * u,
+    typeWidth(cap, capO) + pad,
     typeWidth(label, labO),
   ]);
-  const gap = 4 * u;
+  const gap = 1.8 * size * u;
   const total =
-    widths.reduce((s, [a, b]) => s + a + 1.2 * u + b, 0) + gap * (keys.length - 1);
+    widths.reduce((s, [a, b]) => s + a + labGap + b, 0) + gap * (keys.length - 1);
   let x = cx - total / 2;
   const h = size * 1.8 * u;
   keys.forEach(([cap, label], i) => {
     const [cw, lw] = widths[i];
     noFill();
     stroke(255, 220);
-    strokeWeight(max(1.5, 0.18 * u));
-    rect(x, y - h / 2, cw, h, 0.5 * u);
+    strokeWeight(max(1.5, 0.08 * size * u));
+    rect(x, y - h / 2, cw, h, 0.25 * size * u);
     type(cap, x + cw / 2, y, { ...capO, align: "center" });
-    type(label, x + cw + 1.2 * u, y, labO);
-    x += cw + 1.2 * u + lw + gap;
+    type(label, x + cw + labGap, y, labO);
+    x += cw + labGap + lw + gap;
   });
 }
 
 function drawDefinition(y, u) {
   DEFINITION.forEach((str, i) =>
-    heading(str, y + i * 0.055, 2.1, u, { color: "rgba(255,255,255,0.85)" }),
+    heading(str, y + i * 0.045, T.S, u, { color: TEXT.secondary }),
   );
 }
 
@@ -861,6 +1241,44 @@ function drawDefinition(y, u) {
 function fitBox(w, h, cx, cy, maxW, maxH) {
   const s = min(maxW / w, maxH / h);
   return { x: cx - (w * s) / 2, y: cy - (h * s) / 2, w: w * s, h: h * s, s };
+}
+
+// How blurred the photo is `ms` after it appears: 1 = fully blurred, 0 = clear
+function blurAt(ms) {
+  return max(0, 1 - ms / CLEAR_MS);
+}
+
+// Draws c into (x, y, w, h) with the game's blur. The visitor's screen and the AI's input both
+// use this, so they see the same photo. `scale` = device pixels per drawing unit.
+function drawBlurred(ctx, c, x, y, w, h, amount, scale = 1) {
+  const px = amount * max(w, h) * 0.06;
+  if (px < 0.5) {
+    ctx.drawImage(c, x, y, w, h);
+  } else if ("filter" in ctx) {
+    ctx.filter = `blur(${px * scale}px)`;
+    ctx.drawImage(c, x, y, w, h);
+    ctx.filter = "none";
+  } else {
+    // Browsers without canvas blur: shrink, then enlarge smoothly
+    const t = document.createElement("canvas");
+    t.width = max(2, round(w / px));
+    t.height = max(2, round(h / px));
+    t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
+    ctx.drawImage(t, x, y, w, h);
+  }
+}
+
+// The photo as the visitor sees it at this blur, on the same dark background
+function blurredCopy(c, amount) {
+  if (amount <= 0) return c;
+  const out = document.createElement("canvas");
+  out.width = c.width;
+  out.height = c.height;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = css(BG);
+  ctx.fillRect(0, 0, out.width, out.height);
+  drawBlurred(ctx, c, 0, 0, out.width, out.height, amount);
+  return out;
 }
 
 // Draws a photo canvas in `view`; amount 1 = fully blurred, 0 = clear
@@ -871,89 +1289,43 @@ function drawPhoto(c, amount) {
   ctx.beginPath();
   ctx.rect(x, y, w, h);
   ctx.clip();
-  const px = amount * max(w, h) * 0.06;
-  if (px < 0.5) {
-    ctx.drawImage(c, x, y, w, h);
-  } else if ("filter" in ctx) {
-    ctx.filter = `blur(${px * pixelDensity()}px)`;
-    ctx.drawImage(c, x, y, w, h);
-  } else {
-    // Browsers without canvas blur: shrink, then enlarge smoothly
-    const t = document.createElement("canvas");
-    t.width = max(2, round(w / px));
-    t.height = max(2, round(h / px));
-    t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
-    ctx.drawImage(t, x, y, w, h);
-  }
+  drawBlurred(ctx, c, x, y, w, h, amount, pixelDensity());
   ctx.restore();
 }
 
 function drawStart(u, now) {
   drawBackdropPhoto(now);
   view = { x: 0, y: 0, w: width, h: height, s: 1 };
-  drawScanLine(u);
   stroke(255, 120);
   strokeWeight(max(1.5, 0.2 * u));
   drawBrackets(2 * u, 2 * u, width - 4 * u, height - 4 * u, 5 * u);
 
-  heading("SPOT THE HUMAN", 0.2, 1.7, u, {
-    font: MONO,
-    weight: 400,
-    spacing: 1.2 * u,
-    color: "rgba(255,255,255,0.65)",
+  // Hierarchy: question (big) -> one line of rules -> what counts as a human -> start prompt.
+  // The H / N keys are shown on the countdown screen.
+  heading("Spot the Human · You vs AI", 0.22, T.S, u, {
+    weight: BOLD,
+    color: "rgba(255,255,255,0.6)",
   });
-  // The only big element
-  heading("Can you spot a human faster than AI?", 0.33, 4.5, u, {
-    weight: 500,
+  heading("Can you spot a human better than AI?", 0.35, T.L, u, {
+    weight: BOLD,
     glow: 1.5 * u,
   });
-  heading(
-    `${PHOTOS_PER_ROUND} photos. You vs AI. Be fast, be right.`,
-    0.43,
-    2.3,
-    u,
-    { color: "rgba(255,255,255,0.85)" },
-  );
-  drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.525, u, 1.9);
+  heading(`${PHOTOS_PER_ROUND} photos. Same rules for you and AI: be right, be fast.`, 0.445, T.M, u, {
+    color: TEXT.secondary,
+  });
+
   DEFINITION_SHORT.forEach((l, i) =>
-    heading(l, 0.605 + i * 0.042, 1.7, u, { color: "rgba(255,255,255,0.7)" }),
+    heading(l, 0.58 + i * 0.045, T.S, u, { color: TEXT.secondary }),
   );
 
-  drawScoreboard(u);
-
+  // The only all-capitals text in the UI
   const ready = state !== "LOADING";
-  const info = now < toast.until ? toast.text : loadError || (ready ? "" : "LOADING MODELS...");
-  heading(info || "PRESS ANY KEY TO START", 0.925, 2.4, u, {
-    font: MONO,
-    weight: 500,
+  const info = now < toast.until ? toast.text : loadError || (ready ? "" : "Loading models...");
+  heading(info || "PRESS ANY KEY TO START", 0.8, T.M, u, {
+    weight: BOLD,
     spacing: info ? 0 : 0.3 * u,
-    color: `rgba(255,255,255,${info ? 1 : 0.7 + 0.3 * sin(now / 600)})`,
+    color: `rgba(255,255,255,${info ? 1 : 0.75 + 0.25 * sin(now / 600)})`,
   });
-}
-
-// Running total: label on top, HUMANS left (green), AI right (grey)
-function drawScoreboard(u) {
-  const cx = width / 2;
-  heading("ALL VISITORS VS AI", 0.755, 1.6, u, {
-    font: MONO,
-    weight: 400,
-    spacing: 0.5 * u,
-    color: "rgba(255,255,255,0.65)",
-  });
-  const y = height * 0.82;
-  const gap = 2.4 * u;
-  const name = { size: 1.8 * u, weight: 400, spacing: 0.2 * u };
-  const num = { size: 3.2 * u, weight: 500 };
-  stroke(255, 80);
-  strokeWeight(max(1, 0.1 * u));
-  line(cx, y - 1.9 * u, cx, y + 1.9 * u);
-
-  const left = str(totals.humans);
-  type(left, cx - gap, y, { ...num, align: "right", color: css(SPOT_COLORS.human) });
-  type("HUMANS", cx - gap - typeWidth(left, num) - 1.4 * u, y, { ...name, align: "right" });
-  const grey = "rgba(255,255,255,0.75)";
-  const w = type(str(totals.ai), cx + gap, y, { ...num, color: grey });
-  type("AI", cx + gap + w + 1.4 * u, y, { ...name, color: grey });
 }
 
 // Faint blurred library photo behind the start screen, crossfading to the next one
@@ -994,95 +1366,175 @@ async function loadBackdropPhoto() {
   }
 }
 
+// Between the start screen and the first photo: the two answer keys, then 3, 2, 1
+function drawCountdown(u, now) {
+  stageTag("1/3 Spot", u);
+  heading("Is there a human in the photo?", 0.18, T.L, u, { weight: BOLD });
+  heading("Photos start blurred. Can you spot the human faster than AI?", 0.265, T.M, u, {
+    color: TEXT.secondary,
+  });
+  drawCountNumber(u, now, COUNTDOWN_MS, 0.52);
+  drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.8, u);
+}
+
+// Big countdown number; each one starts bright and fades a little during its second
+function drawCountNumber(u, now, total, y) {
+  const t = now - stageStart;
+  const n = max(1, ceil((total - t) / 1000));
+  const f = (t % 1000) / 1000;
+  heading(str(n), y, T.L, u, {
+    font: MONO,
+    weight: BOLD,
+    color: `rgba(255,255,255,${1 - 0.6 * f})`,
+    glow: 2 * u,
+  });
+}
+
+// Between SPOT and BECOME: the rules, what the colours mean, then 10 ... 1
+function drawBecomeIntro(u, now) {
+  stageTag("2/3 Become", u);
+  heading("Now be the human the AI misses.", 0.15, T.L, u, { weight: BOLD });
+  const rules = [
+    "Stay in the camera's view. Walking out doesn't count.",
+    "Hide, cover, twist or disguise yourself until the frame turns green.",
+    `Green: press Space to save the moment (up to ${WALL_MAX} photos). Enter to finish.`,
+  ];
+  rules.forEach((l, i) =>
+    heading(l, 0.27 + i * 0.06, T.M, u, { color: TEXT.secondary }),
+  );
+  drawLegend(u, height * 0.5);
+  drawCountNumber(u, now, BECOME_INTRO_MS, 0.72);
+  heading(`You have ${BECOME_MS / 1000} seconds.`, 0.86, T.S, u, {
+    font: MONO,
+    color: "rgba(255,255,255,0.6)",
+  });
+}
+
+// One row: colour swatch + what it means in BECOME
+function drawLegend(u, y) {
+  const items = [
+    [STATES.DETECTED.accent, "AI sees you"],
+    [STATES.UNSURE.accent, "Unsure"],
+    [STATES.UNDETECTED.accent, "Fooled"],
+    [STATES.LOADING.accent, "Nobody there"],
+  ];
+  const o = { size: T.S * u, weight: BOLD };
+  const sw = 1.4 * u;
+  const inner = 0.9 * u;
+  const gap = 3.5 * u;
+  const widths = items.map(([, l]) => sw + inner + typeWidth(l, o));
+  let x = width / 2 - (widths.reduce((a, b) => a + b, 0) + gap * (items.length - 1)) / 2;
+  items.forEach(([c, l], i) => {
+    noStroke();
+    fill(...c);
+    rect(x, y - sw / 2, sw, sw, 0.2 * u);
+    type(l, x + sw + inner, y, { ...o, color: css(c) });
+    x += widths[i] + gap;
+  });
+}
+
 function drawSpot(u, now) {
   const q = game.q;
   const shown = q.phase === "reveal";
-  stageTag("1/3 SPOT", u);
-  type(`PHOTO ${game.index + 1}/${game.photos.length}`, width - 3 * u, height * 0.05, {
-    size: 1.8 * u,
-    spacing: 0.2 * u,
+  stageTag("1/3 Spot", u);
+  type(`Photo ${game.index + 1}/${game.photos.length}`, width - 3 * u, height * 0.05, {
+    size: T.S * u,
     align: "right",
-    color: "rgba(255,255,255,0.75)",
+    color: TEXT.secondary,
   });
   heading(
     shown ? reaction(q) : "Is there a human in this photo?",
     0.09,
-    shown ? 4.2 : 3.4,
+    T.L,
     u,
-    shown ? { weight: 500 } : {},
+    shown ? { weight: BOLD } : {},
   );
 
   const c = q.photo.canvas;
   if (q.phase === "load" || !c) {
-    heading("LOADING PHOTO...", 0.45, 2.4, u, { font: MONO });
+    heading("Loading photo...", 0.45, T.M, u, { font: MONO });
     view = fitBox(4, 3, width / 2, height * 0.46, 44 * u, height * 0.6);
   } else {
     view = fitBox(c.width, c.height, width / 2, height * 0.46, 44 * u, height * 0.6);
-    drawPhoto(c, shown ? 0 : max(0, 1 - (now - q.start) / CLEAR_MS));
-    drawScanLine(u);
+    drawPhoto(c, shown ? 0 : blurAt(now - q.start));
   }
   drawFrame(u);
 
-  // You (left)
-  const cols = { w: 22 * u, y: height * 0.46 };
-  const wrong = WRONG_POINTS;
-  drawPlayer("YOU", 3 * u, cols, game.you, u, [
-    q.answer ? says(q.answer) : "YOUR TURN",
-    q.answer ? (q.time / 1000).toFixed(1) + " SEC" : "",
-    shown ? (q.youRight ? "CORRECT +" + q.points : "WRONG " + wrong) : "",
-  ]);
-  // AI (right): locked in after its thinking time, but shown only once the visitor has answered
-  const thinking = q.phase === "load" || now - q.start < AI_DELAY;
-  drawPlayer("AI", width - 3 * u - cols.w, cols, game.ai, u, [
-    shown ? says(q.ai) : thinking ? "THINKING..." : "LOCKED IN",
-    shown ? floor(q.score * 100) + "% HUMAN" : "",
-    shown ? (q.aiRight ? "CORRECT +" + RIGHT_POINTS : "WRONG " + wrong) : "",
-  ]);
+  // Both columns: the same two groups, no labels. Group 1: choice + time. Group 2: score
+  // (+ speed bonus). After the reveal they turn green (right) or red (wrong).
+  const cols = { w: 24 * u, y: height * 0.46 };
+  const list = (answer, ms, pts) => [
+    [says(answer), secs(ms)],
+    shown
+      ? [
+          pts.total > 0 ? `Correct +${RIGHT_POINTS}` : `Wrong ${pts.total}`,
+          ...(pts.bonus > 0 ? [`+${pts.bonus} speed`] : []),
+        ]
+      : [],
+  ];
+  const tint = (right) => (shown ? css(right ? GOOD : BAD) : "#fff");
+  drawPlayer("You", 3 * u, cols, str(game.you), u,
+    q.answer ? list(q.answer, q.time, q.you) : [], tint(q.youRight));
+  // AI (right): nothing while the visitor decides (an early "answered" would give the answer
+  // away). Only if the visitor has answered and the AI is still looking: "Thinking...".
+  drawPlayer("AI", width - 3 * u - cols.w, cols, str(game.ai), u,
+    shown ? list(q.ai, q.aiMs, q.aiPts) : q.phase === "wait" ? [["Thinking..."]] : [],
+    tint(q.aiRight));
 
   if (shown) {
-    heading(`CORRECT ANSWER: ${says(q.photo.answer)}`, 0.83, 3.4, u, {
-      weight: 500,
-      color: css(accent),
-      glow: 1.5 * u,
-    });
-    drawKeys([["SPACE", "Next photo"]], width / 2, height * 0.93, u);
-  } else {
-    drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.9, u, 2.8);
+    // The answer itself is plain white: the colour already says whether you were right
+    heading(`Correct answer: ${says(q.photo.answer)}`, 0.815, T.M, u, { weight: BOLD });
+    // Why the AI answered as it did (explains, doesn't score)
+    heading(
+      `AI confidence when it answered: ${floor(q.score * 100)}% human (${round(AI_HUMAN * 100)}% or more = human)`,
+      0.862,
+      T.S,
+      u,
+      { font: MONO, color: TEXT.secondary },
+    );
+    drawKeys([["Space", "Next photo"]], width / 2, height * 0.93, u);
+  } else if (q.phase !== "wait") {
+    // Hidden once answered: the visitor's choice can't change any more
+    drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.9, u);
   }
 }
 
-// One side column in SPOT: name, score and up to three lines about the current photo
-function drawPlayer(name, x, { w, y }, score, u, lines) {
-  type(name, x, y - 13 * u, { font: HEAD, weight: 500, size: 3.4 * u });
-  type(str(score), x, y - 7.5 * u, {
-    weight: 300,
-    size: fitType(str(score), 6.5 * u, w, { weight: 300 }),
-  });
-  type("POINTS", x, y - 3 * u, {
-    size: 1.8 * u,
-    spacing: 0.3 * u,
-    color: "rgba(255,255,255,0.75)",
-  });
-  lines.forEach((l, i) => {
-    const o = { weight: i === 1 ? 400 : 500 };
-    type(l, x, y + (3 + i * 4) * u, {
-      ...o,
-      size: fitType(l || " ", 2.8 * u, w, o),
-    });
-  });
+// One side column in SPOT: name, points and the current photo's result.
+// `groups` is a list of line groups (choice + time, then score + speed), drawn evenly spaced.
+function drawPlayer(name, x, { w, y }, score, u, groups, color = "#fff") {
+  type(name, x, y - 11.5 * u, { weight: BOLD, size: T.M * u });
+  type(score, x, y - 6.5 * u, { weight: BOLD, size: T.L * u });
+  type("Points", x, y - 2.8 * u, { size: T.S * u, color: TEXT.secondary });
+  // Every line the same distance apart: choice, time, score, speed
+  const LINE = 3.4 * u;
+  groups.flat().forEach((l, i) =>
+    type(l, x, y + 2 * u + i * LINE, { weight: REGULAR, size: T.M * u, color }),
+  );
 }
 
 function drawResult(u) {
-  stageTag("1/3 SPOT", u);
-  heading(`YOU ${game.you} : AI ${game.ai}`, 0.15, 6.5, u, {
+  stageTag("1/3 Spot", u);
+  const n = game.results.length;
+  heading(`You ${game.you} : AI ${game.ai}`, 0.13, T.L, u, {
     font: MONO,
-    weight: 500,
+    weight: BOLD,
     glow: u,
   });
+  // Where the points came from: accuracy and speed, for both players
+  const right = (key) => game.results.filter((q) => q[key]).length;
+  const avg = (key) => secs(game.results.reduce((s, q) => s + q[key], 0) / n);
+  heading(
+    `Correct: you ${right("youRight")}/${n}, AI ${right("aiRight")}/${n}.  ` +
+      `Average time: you ${avg("time")}, AI ${avg("aiMs")}`,
+    0.215,
+    T.S,
+    u,
+    { color: TEXT.secondary },
+  );
   const groups = [
-    ["YOU WON", game.results.filter((q) => q.youRight && !q.aiRight)],
-    ["AI WON", game.results.filter((q) => q.aiRight && !q.youRight)],
-    ["TIE", game.results.filter((q) => q.youRight === q.aiRight)],
+    ["Only you right", game.results.filter((q) => q.youRight && !q.aiRight)],
+    ["Only AI right", game.results.filter((q) => q.aiRight && !q.youRight)],
+    ["Same result", game.results.filter((q) => q.youRight === q.aiRight)],
   ];
   const colW = 28 * u;
   const gap = 4 * u;
@@ -1090,8 +1542,8 @@ function drawResult(u) {
   groups.forEach(([label, list], i) => {
     const x = x0 + i * (colW + gap);
     type(`${label}: ${list.length}`, x, height * 0.3, {
-      size: 2.4 * u,
-      weight: 500,
+      size: T.M * u,
+      weight: BOLD,
     });
     // Up to 10 whole photos in a 5 x 2 grid
     const cell = colW / 5;
@@ -1107,15 +1559,14 @@ function drawResult(u) {
       drawingContext.drawImage(q.photo.canvas, b.x, b.y, b.w, b.h);
     });
     if (!list.length)
-      type("NONE", x, height * 0.38, {
-        size: 2 * u,
-        color: "rgba(255,255,255,0.7)",
+      type("None", x, height * 0.38, {
+        size: T.S * u,
+        color: TEXT.secondary,
       });
   });
-  heading("Now it's your turn to be seen. Step into the zone.", 0.8, 3.4, u, {
-    weight: 500,
-  });
-  drawKeys([["ANY KEY", "Continue"]], width / 2, height * 0.91, u, 2.4);
+  // Links SPOT to BECOME; the rules follow on the next screen
+  heading("Next: be the human the AI misses.", 0.8, T.M, u, { weight: BOLD });
+  drawKeys([["Any key", "Continue"]], width / 2, height * 0.9, u);
 }
 
 function drawBecome(u, now) {
@@ -1128,7 +1579,6 @@ function drawBecome(u, now) {
   drawVideo();
   if (SHOW_SKELETON) drawSkeleton(u);
   drawPeople(u);
-  drawScanLine(u);
   drawFrame(u);
 
   // Flash after a capture
@@ -1139,17 +1589,18 @@ function drawBecome(u, now) {
     rect(view.x, view.y, view.w, view.h);
   }
 
-  stageTag("2/3 BECOME", u);
+  // Hierarchy: status (big, coloured) -> video -> confidence -> everything else.
+  // The rules were on the intro screen, so there is no instruction line here.
+  stageTag("2/3 Become", u);
   const left = max(0, ceil((BECOME_MS - (now - stageStart)) / 1000));
-  type(`TIME ${left}`, width - 3 * u, height * 0.07, {
-    size: 4 * u,
-    weight: 500,
+  type(`Time ${left}`, width - 3 * u, height * 0.05, {
+    size: T.M * u,
+    weight: BOLD,
     align: "right",
+    color: left <= 10 ? css(BAD) : "rgba(255,255,255,0.85)",
   });
-  heading("Make the AI stop seeing you.", 0.065, 3, u);
-  heading(STATES[state].label, 0.145, 4.4, u, {
-    weight: 500,
-    spacing: 0.6 * u,
+  heading(becomeLabel(), 0.11, T.L, u, {
+    weight: BOLD,
     color: css(accent),
     glow: 2 * u,
   });
@@ -1161,11 +1612,13 @@ function drawBecome(u, now) {
   const full = wall.length >= WALL_MAX;
   const cooling = now - lastCapture < COOLDOWN_MS;
   let lines = null;
-  if (!camOn) lines = ["CAMERA NOT AVAILABLE", "Allow camera access"];
+  if (!camOn) lines = ["Camera not available", "Allow camera access"];
   else if (cooling) lines = ["Photo saved to your wall!"];
-  else if (full) lines = ["Your wall is full. Press ENTER."];
-  else if (isFooled()) lines = ["You fooled the AI!", "Press SPACE to save this moment."];
-  else if (now < notYetUntil) lines = ["Not yet: get green first."];
+  else if (full) lines = ["Your wall is full. Press Enter."];
+  else if (isFooled()) lines = ["You're here, but the AI can't see you!", "Press Space to save this moment."];
+  else if (emptyFrame() && seenOnce)
+    lines = ["You left the frame.", "That doesn't fool the AI. Stay in view."];
+  else if (now < notYetUntil) lines = ["Not yet: stay in view and get green."];
   else if (!seenOnce) lines = ["Step into the zone."];
   if (lines) {
     const lh = 4.2 * u;
@@ -1175,10 +1628,10 @@ function drawBecome(u, now) {
     fill(...BG, 225);
     rect(view.x, by, view.w, bh);
     lines.forEach((l, i) => {
-      const o = { font: HEAD, weight: 500 };
+      const o = { font: HEAD, weight: BOLD };
       type(l, width / 2, by + u + lh * (i + 0.5), {
         ...o,
-        size: fitType(l, 3 * u, view.w * 0.94, o),
+        size: fitType(l, T.M * u, view.w * 0.94, o),
         align: "center",
       });
     });
@@ -1192,32 +1645,29 @@ function drawBecome(u, now) {
 function drawBecomeKeys(u, canSave, now) {
   const keys = [
     [
-      "SPACE",
+      "Space",
       ["Save when", "green"],
       canSave
         ? css(STATES.UNDETECTED.accent, 0.8 + 0.2 * sin(now / 300))
         : "rgba(255,255,255,0.4)",
     ],
-    ["ENTER", ["Finish"], "rgba(255,255,255,0.86)"],
+    ["Enter", ["Finish"], "rgba(255,255,255,0.86)"],
   ];
   // Same column as drawStats
   const x = view.x + view.w + 5 * u;
   const colW = min(view.x - 8 * u, 22 * u);
 
-  // Widths for a given unit: box, gap, longest label line
-  const boxW = (k) => typeWidth("SPACE", { size: 1.7 * k, weight: 500 }) + 1.6 * k;
-  const rowW = (k, str) => boxW(k) + k + typeWidth(str, { size: 1.7 * k });
-  // One-line label; in narrow panels it wraps so the text stays large
-  let k = u * min(1, colW / rowW(u, "Save when green"));
-  const wrap = k < 0.8 * u;
-  if (wrap) k = u * min(1, colW / rowW(u, "Save when"));
-
-  const size = 1.7 * k;
+  // Size S always; in narrow panels the label wraps onto two lines instead of shrinking
+  const k = u;
+  const size = T.S * u;
+  const boxW = () => typeWidth("Space", { size, weight: BOLD }) + 1.6 * k;
+  const rowW = (str) => boxW() + k + typeWidth(str, { size });
+  const wrap = rowW("Save when green") > colW;
   const boxH = 2.6 * k;
   // Centre the capital letters on the box, not the font's line box
   const ctx = drawingContext;
   ctx.save();
-  ctx.font = `500 ${size}px ${MONO}`;
+  ctx.font = `${BOLD} ${size}px ${MONO}`;
   ctx.textBaseline = "middle";
   const m = ctx.measureText("H");
   ctx.restore();
@@ -1229,10 +1679,10 @@ function drawBecomeKeys(u, canSave, now) {
     noFill();
     stroke(color);
     strokeWeight(max(1.5, 0.18 * u));
-    rect(x, y - boxH / 2, boxW(k), boxH, 0.5 * k);
-    type(cap, x + 0.8 * k, y + dy, { size, weight: 500, color });
+    rect(x, y - boxH / 2, boxW(), boxH, 0.5 * k);
+    type(cap, x + 0.8 * k, y + dy, { size, weight: BOLD, color });
     lines.forEach((l, i) =>
-      type(l, x + boxW(k) + k, y + dy + (i - (lines.length - 1) / 2) * 2 * k, {
+      type(l, x + boxW() + k, y + dy + (i - (lines.length - 1) / 2) * 2 * k, {
         size,
         color,
       }),
@@ -1245,8 +1695,8 @@ function drawBecomeKeys(u, canSave, now) {
 function drawWallStrip(u, now) {
   const x0 = 3 * u;
   type(`Photos: ${wall.length}/${WALL_MAX}`, x0, height * 0.765, {
-    size: 2.4 * u,
-    weight: 500,
+    size: T.M * u,
+    weight: BOLD,
   });
   const w = 5.8 * u;
   const h = 4.35 * u;
@@ -1267,8 +1717,8 @@ function drawWallStrip(u, now) {
 
 // CONTRIBUTE: all captured photos together, before they are reviewed one by one
 function drawWallReview(u) {
-  stageTag("3/3 CONTRIBUTE", u);
-  heading("Here are the moments you fooled the AI.", 0.14, 4, u, { weight: 500 });
+  stageTag("3/3 Contribute", u);
+  heading("Here are the moments you fooled the AI.", 0.14, T.L, u, { weight: BOLD });
   const cols = min(3, wall.length);
   const rows = ceil(wall.length / 3);
   const cw = 28 * u;
@@ -1298,41 +1748,39 @@ function drawCaptured(u, y, maxH) {
   view = fitBox(c.width, c.height, width / 2, height * y, 60 * u, height * maxH);
   drawingContext.drawImage(c, view.x, view.y, view.w, view.h);
   drawFrame(u);
-  type(`PHOTO ${reviewAt + 1}/${wall.length}`, width - 3 * u, height * 0.05, {
-    size: 1.8 * u,
-    spacing: 0.2 * u,
+  type(`Photo ${reviewAt + 1}/${wall.length}`, width - 3 * u, height * 0.05, {
+    size: T.S * u,
     align: "right",
-    color: "rgba(255,255,255,0.75)",
+    color: TEXT.secondary,
   });
 }
 
 function drawConsent(u) {
-  stageTag("3/3 CONTRIBUTE", u);
+  stageTag("3/3 Contribute", u);
   drawCaptured(u, 0.42, 0.52);
-  heading("Add this photo to the archive?", 0.76, 3.6, u, { weight: 500 });
-  heading("Future visitors will see it as a question.", 0.83, 2.6, u);
+  heading("Add this photo to the archive?", 0.76, T.L, u, { weight: BOLD });
+  heading("Future visitors will see it as a question.", 0.835, T.M, u, { color: TEXT.secondary });
   drawKeys(
     [["Y", "Yes, add it"], ["N", "No, discard it"]],
     width / 2,
     height * 0.92,
     u,
-    2.6,
   );
 }
 
 function drawLabel(u) {
-  stageTag("3/3 CONTRIBUTE", u);
-  heading("Is there a human in this photo?", 0.13, 3.6, u, {
-    weight: 500,
+  stageTag("3/3 Contribute", u);
+  heading("Is there a human in this photo?", 0.13, T.L, u, {
+    weight: BOLD,
   });
   drawCaptured(u, 0.45, 0.46);
   drawDefinition(0.76, u);
-  drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.92, u, 2.6);
+  drawKeys([["H", "Human"], ["N", "No human"]], width / 2, height * 0.92, u);
 }
 
 function drawMessage(u) {
-  heading(message.big, 0.45, 5, u, { weight: 500, glow: 1.5 * u });
-  if (message.small) heading(message.small, 0.56, 2.8, u);
+  heading(message.big, 0.45, T.L, u, { weight: BOLD, glow: 1.5 * u });
+  if (message.small) heading(message.small, 0.54, T.M, u, { color: TEXT.secondary });
 }
 
 // ---------- Drawing pieces (from A2) ----------
@@ -1386,21 +1834,6 @@ function drawFrame(u) {
   glow("transparent", 0);
 }
 
-// Faint horizontal line sweeping down the video with a short fading trail
-function drawScanLine(u) {
-  const { x, y, w, h } = view;
-  const sy = y + ((millis() % SCAN_MS) / SCAN_MS) * h;
-  strokeWeight(1);
-  for (let i = 0; i < 30; i++) {
-    const ly = sy - i * 0.25 * u;
-    if (ly < y) break;
-    stroke(...accent, 28 * (1 - i / 30));
-    line(x, ly, x + w, ly);
-  }
-  stroke(...accent, 70);
-  line(x, sy, x + w, sy);
-}
-
 // Video pixels -> mirrored screen position
 function toScreen(px, py) {
   return [view.x + view.w - px * view.s, view.y + py * view.s];
@@ -1435,8 +1868,8 @@ function drawPeople(u) {
     strokeWeight(max(1.5, 0.16 * u));
     drawBrackets(x1, y1, bw, bh, len);
 
-    const tag = "HUMAN " + round(p.score * 100) + "%";
-    const opts = { size: 1.8 * u, weight: 500, spacing: 0.15 * u };
+    const tag = "Human " + round(p.score * 100) + "%";
+    const opts = { size: T.S * u, weight: BOLD };
     const th = 3 * u;
     const tw = typeWidth(tag, opts) + 1.6 * u;
     // Above the box; if the box touches the top of the video, inside at the bottom so it doesn't cover the face
@@ -1514,20 +1947,14 @@ function drawStats(u) {
   const colW = min(x - gap - 3 * u, 22 * u);
   if (colW < 10 * u) return; // window too narrow for side panels
   const cy = y + h / 2;
-  const labelOpts = {
-    weight: 400,
-    spacing: 0.2 * u,
-    color: "rgba(255,255,255,0.8)",
-  };
-  const label = (str, lx, ly) =>
-    type(str, lx, ly, { ...labelOpts, size: fitType(str, 1.8 * u, colW, labelOpts) });
-  const numOpts = { size: 8.5 * u, weight: 300, color: "#fff" };
+  const labelOpts = { weight: REGULAR, size: T.S * u, color: TEXT.secondary };
+  const label = (str, lx, ly) => type(str, lx, ly, labelOpts);
+  const numOpts = { size: T.L * u, weight: BOLD, color: TEXT.primary };
 
   // Confidence
   const lx = x - gap - colW;
-  label("HUMAN CONFIDENCE", lx, cy - 6.5 * u);
-  const nw = type(str(round(topScore * 100)), lx - 0.4 * u, cy, numOpts);
-  type("%", lx + nw, cy + 1.5 * u, { ...numOpts, size: 3.4 * u });
+  label("Human confidence", lx, cy - 5 * u);
+  type(`${round(topScore * 100)}%`, lx, cy, numOpts);
 
   const by = cy + 6 * u;
   noStroke();
@@ -1539,39 +1966,21 @@ function drawStats(u) {
   for (const t of [LOW, HIGH])
     rect(lx + colW * t - 0.5, by - 0.6 * u, 1, 1.5 * u);
   label("0", lx, by + 2.2 * u);
-  type("100", lx + colW, by + 2.2 * u, {
-    ...labelOpts,
-    size: 1.8 * u,
-    align: "right",
-  });
+  type("100", lx + colW, by + 2.2 * u, { ...labelOpts, align: "right" });
 
-  // Humans count
   const rx = x + w + gap;
-  const count = people.filter((p) => p.score >= LOW).length;
-  label("HUMANS DETECTED", rx, cy - 13.5 * u);
-  type(str(count), rx - 0.4 * u, cy - 8 * u, numOpts);
 
-  // One segment per detected human, matching the confidence bar
-  const segs = max(6, count);
-  const segGap = 0.5 * u;
-  const segW = (colW - segGap * (segs - 1)) / segs;
-  noStroke();
-  for (let i = 0; i < segs; i++) {
-    if (i < count) fill(...accent);
-    else fill(255, 30);
-    rect(rx + i * (segW + segGap), cy - 3 * u, segW, 0.3 * u);
-  }
-
-  // AI thinks you are
-  label("AI THINKS YOU ARE", rx, cy + 1.5 * u);
+  // What COCO-SSD thinks it sees (aligned with the confidence label on the left)
+  label("AI thinks you are", rx, cy - 5 * u);
   const rows = thinks.length
-    ? thinks.map((t) => `${t.name.toUpperCase()} ${round(t.score * 100)}%`)
-    : ["NOTHING"];
+    ? thinks.map((t) => `${t.name[0].toUpperCase() + t.name.slice(1)} ${round(t.score * 100)}%`)
+    : ["Nothing"];
   rows.forEach((row, i) => {
-    const o = { weight: i ? 400 : 500 };
-    type(row, rx, cy + (5.2 + i * 3.5) * u, {
-      ...o,
-      size: fitType(row, (i ? 2 : 2.6) * u, colW, o),
+    // First guess at M, the rest at S
+    type(row, rx, cy + (i ? 1.4 + i * 2.6 : 0) * u, {
+      weight: i ? REGULAR : BOLD,
+      size: (i ? T.S : T.M) * u,
+      color: i ? TEXT.secondary : TEXT.primary,
     });
   });
 }
@@ -1585,9 +1994,9 @@ function drawFigurePanel(u) {
     lit[part.label] = part.names.some((n) => seen[n]);
 
   const H = min(height * 0.16, 9 * u);
-  const textOpts = { size: 1.8 * u, weight: 400, spacing: 0.2 * u };
-  const col1 = typeWidth("HANDS", textOpts) + 2.5 * u;
-  const listW = col1 + 1.6 * u + typeWidth("HIDDEN", textOpts);
+  const textOpts = { size: T.S * u, weight: REGULAR };
+  const col1 = typeWidth("Hands", textOpts) + 2.5 * u;
+  const listW = col1 + 1.6 * u + typeWidth("Hidden", textOpts);
   const figW = H * 0.55;
   const gap = 5 * u;
   const x0 = (width - (figW + gap + listW)) / 2;
@@ -1604,7 +2013,7 @@ function drawFigurePanel(u) {
     const y = ly + i * rowH;
     const on = lit[part.label];
     const c = on ? css(accent) : "rgba(255,255,255,0.75)";
-    type(part.label.toUpperCase(), lx, y, { ...textOpts, color: c });
+    type(part.label, lx, y, { ...textOpts, color: c });
     const mx = lx + col1 + 0.45 * u;
     if (on) {
       noStroke();
@@ -1615,7 +2024,7 @@ function drawFigurePanel(u) {
       strokeWeight(1);
     }
     circle(mx, y, 0.9 * u);
-    type(on ? "SEEN" : "HIDDEN", mx + 1.15 * u, y, { ...textOpts, color: c });
+    type(on ? "Seen" : "Hidden", mx + 1.15 * u, y, { ...textOpts, color: c });
   });
 }
 
@@ -1675,7 +2084,7 @@ function css(c, alpha = 1) {
   return `rgba(${round(c[0])},${round(c[1])},${round(c[2])},${alpha})`;
 }
 
-function typeWidth(str, { font = MONO, size, weight = 400, spacing = 0 }) {
+function typeWidth(str, { font = MONO, size, weight = REGULAR, spacing = 0 }) {
   drawingContext.font = `${weight} ${size}px ${font}`;
   if (!spacing) return drawingContext.measureText(str).width;
   let w = 0;
@@ -1694,7 +2103,7 @@ function type(str, x, y, opts) {
   const {
     font = MONO,
     size,
-    weight = 400,
+    weight = REGULAR,
     spacing = 0,
     align = "left",
     color = "#fff",
